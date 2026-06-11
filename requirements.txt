@@ -1,0 +1,10 @@
+opencv-python>=4.8.0
+ultralytics>=8.0.0
+numpy>=1.24.0
+pandas>=2.0.0
+scipy>=1.10.0
+torch>=2.0.0
+
+# Face recognition (requires dlib — see README for Windows install steps)
+# pip install cmake dlib face_recognition
+face_recognition>=1.3.0
