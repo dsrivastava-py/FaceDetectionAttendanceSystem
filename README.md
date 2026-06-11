@@ -15,6 +15,9 @@ Real-time face detection and attendance tracking using YOLOv8 + OpenCV + Centroi
 
 ### Bonus Features
 - **Face Tracking with Velocity Prediction**: CentroidTracker now estimates each face's velocity (dx, dy) using exponential moving average. On frame-skipped frames, positions are predicted from velocity — reducing false deregistrations for fast-moving faces.
+- **Hungarian Matching**: Replaced greedy nearest-centroid matching with the Hungarian algorithm (`linear_sum_assignment`) for globally optimal multi-object tracking, preventing ID swaps when faces cross paths.
+- **Interactive Registration**: Press `R` to open a PyQt5 dialog and register all currently "Unknown" faces on screen sequentially without restarting the app.
+- **End-of-Video Freeze**: If the video source ends, the app freezes on the last frame to allow you to finish registering any pending faces. Press `Q` to exit.
 - **Unknown vs Known Face Handling**: Drop reference photos into `known_faces/`. Detected faces are matched against the database. Green box = known person (name shown). Red box = Unknown.
 - **Multi-face Handling Optimization**: Two strategies applied simultaneously:
   1. **Frame Skipping**: YOLO runs every `SKIP_FRAMES` frames (default=2), halving GPU load. Tracker uses velocity prediction on skipped frames.
@@ -23,8 +26,9 @@ Real-time face detection and attendance tracking using YOLOv8 + OpenCV + Centroi
 ## Tech Stack
 - YOLOv8 (Ultralytics) — object/face detection
 - OpenCV — video capture, drawing, video writing
-- Centroid Tracker (custom) — multi-object tracking with velocity
-- face_recognition (dlib) — face recognition against known DB
+- Centroid Tracker (custom) — multi-object tracking with velocity (Hungarian assignment)
+- FaceNet (PyTorch) + MTCNN — highly accurate face recognition and alignment
+- PyQt5 — interactive popup dialogs
 - Pandas/CSV — attendance logging
 - PyTorch (CUDA) — GPU acceleration
 - threading + queue — background I/O
@@ -37,20 +41,9 @@ Real-time face detection and attendance tracking using YOLOv8 + OpenCV + Centroi
 pip install -r requirements.txt
 ```
 
-### 2. Install face_recognition (Windows)
-`face_recognition` requires `dlib`. On Windows:
-```bash
-pip install cmake
-pip install dlib
-pip install face_recognition
-```
-
-If that fails, download a pre-built dlib wheel for your Python version from:
-https://github.com/z-mahmud22/Dlib_Windows_Python3.x
-
-Then: `pip install face_recognition`
-
-> **Note**: If face_recognition is not installed, the system still works fully — all faces are labeled "Unknown".
+### 2. Dependencies
+All dependencies including PyTorch, OpenCV, PyQt5, and Facenet-PyTorch are handled via `requirements.txt`.
+> **Note**: For GPU acceleration, ensure you have the appropriate CUDA toolkit installed for PyTorch.
 
 ### 3. Download YOLOv8 face weights
 Download `yolov8n-face.pt` from the Lindevs GitHub repo and place in project root.
