@@ -19,9 +19,15 @@ Enhancement over basic centroid tracking:
   (where YOLO doesn't run), the tracker can still predict positions from velocity,
   preventing false deregistrations during frame skips.
 
+Frame-skip awareness (BUG FIX):
+  update() now accepts `is_detection_frame` (default True).
+  On skipped frames (is_detection_frame=False), disappeared counters are NOT
+  incremented. Only a real YOLO run that found no face should penalise an ID.
+  This prevents the 2× deregistration acceleration from SKIP_FRAMES=2.
+
 ID assignment principle:
   - nextObjectID is a global counter that only increments, NEVER resets or reuses
-  - Even if a person leaves and returns, they get a new ID
+  - Even if a person leaves and returns, they get a new ID (unless re-ID is used)
   - Total unique IDs ever assigned = total attendance count
 
 Why OrderedDict?
@@ -39,23 +45,27 @@ Why not DeepSORT?
 from collections import OrderedDict
 import numpy as np
 from scipy.spatial import distance as dist
+from scipy.optimize import linear_sum_assignment
 
 
 class CentroidTracker:
-    def __init__(self, maxDisappeared=50, maxDistance=80, velocitySmoothing=0.4):
+    def __init__(self, maxDisappeared=150, maxDistance=120, velocitySmoothing=0.4):
         """
         Parameters
         ----------
         maxDisappeared : int
-            Number of consecutive frames an object can be missing before it is
-            deregistered. Default 50 ≈ ~1.5 seconds at 30 FPS. This handles
-            brief occlusions (e.g., person turns head momentarily).
+            Number of consecutive DETECTION frames a face can be missing before
+            it is deregistered.
+            - Increased from 50 → 150 to handle real-world occlusions
+              (looking down, hand in front of face, brief exits).
+            - At 30 FPS with SKIP_FRAMES=1 this is ~5 seconds of patience.
+            - With the new skip-aware logic, skipped frames do NOT count against
+              this budget, so the effective tolerance is purely about real
+              detection misses.
         maxDistance : int
-            Maximum pixel distance to consider a centroid match valid.
-            If the closest centroid is farther than this, we treat it as a
-            different person rather than a moved one. Increased to 80 pixels
-            to handle frame-skip scenarios (person may move further between
-            processed frames).
+            Maximum pixel distance for a centroid match to be considered valid.
+            Set to 120 to handle movement between detection frames while
+            staying distinct enough to not confuse two nearby people.
         velocitySmoothing : float
             Exponential moving average factor for velocity. 0 = no velocity
             tracking (pure centroid), 1 = always use last displacement.
@@ -65,11 +75,17 @@ class CentroidTracker:
         self.objects = OrderedDict()         # {objectID: (cx, cy)} — active tracks
         self.disappeared = OrderedDict()     # {objectID: int} — frames since last seen
         self.velocity = OrderedDict()        # {objectID: (vx, vy)} — velocity estimate
+
+        # Re-ID cache: store last centroid + embedding of recently deregistered IDs
+        # {objectID: {'centroid': (cx, cy), 'embedding': tensor or None}}
+        self.deregistered_cache = OrderedDict()
+        self._CACHE_LIMIT = 20              # Keep at most 20 deregistered entries
+
         self.maxDisappeared = maxDisappeared
         self.maxDistance = maxDistance
         self.velocitySmoothing = velocitySmoothing
 
-    def register(self, centroid):
+    def register(self, centroid, embedding=None):
         """Add a new object with a unique ID. ID counter always increments."""
         self.objects[self.nextObjectID] = centroid
         self.disappeared[self.nextObjectID] = 0
@@ -77,10 +93,28 @@ class CentroidTracker:
         self.nextObjectID += 1
 
     def deregister(self, objectID):
-        """Remove an object that has been missing too long."""
+        """Remove an object that has been missing too long. Cache its last position."""
+        # Cache last centroid for potential re-ID
+        self.deregistered_cache[objectID] = {
+            'centroid': self.objects[objectID],
+        }
+        # Trim cache if too large (FIFO)
+        while len(self.deregistered_cache) > self._CACHE_LIMIT:
+            oldest = next(iter(self.deregistered_cache))
+            del self.deregistered_cache[oldest]
+
         del self.objects[objectID]
         del self.disappeared[objectID]
         del self.velocity[objectID]
+
+    def rename_object(self, new_id, old_id):
+        """Rename an active object ID to a historical ID (e.g. during Re-ID)."""
+        if new_id in self.objects:
+            self.objects[old_id] = self.objects.pop(new_id)
+        if new_id in self.disappeared:
+            self.disappeared[old_id] = self.disappeared.pop(new_id)
+        if new_id in self.velocity:
+            self.velocity[old_id] = self.velocity.pop(new_id)
 
     def predict(self):
         """
@@ -95,7 +129,7 @@ class CentroidTracker:
             predicted[objectID] = (int(cx + vx), int(cy + vy))
         return predicted
 
-    def update(self, inputRects):
+    def update(self, inputRects, is_detection_frame=True):
         """
         Core tracking logic — called once per frame.
 
@@ -103,6 +137,12 @@ class CentroidTracker:
         ----------
         inputRects : list of (x1, y1, x2, y2)
             Bounding boxes from the detector for the current frame.
+            Pass the real detections on detection frames; pass last_boxes
+            (or []) on skipped frames — but set is_detection_frame=False.
+        is_detection_frame : bool
+            True  → YOLO ran this frame; disappeared counters updated normally.
+            False → Skipped frame; disappeared counters NOT incremented.
+                    Prevents 2x deregistration acceleration from frame-skipping.
 
         Returns
         -------
@@ -110,7 +150,6 @@ class CentroidTracker:
             Currently tracked objects and their centroid positions.
         """
         # ── Step 1: Compute centroids from bounding boxes ──────────────
-        # centroid_x = (x1 + x2) / 2,  centroid_y = (y1 + y2) / 2
         inputCentroids = []
         for (x1, y1, x2, y2) in inputRects:
             cX = int((x1 + x2) / 2.0)
@@ -118,17 +157,18 @@ class CentroidTracker:
             inputCentroids.append((cX, cY))
 
         # ── CASE 1: No detections this frame ───────────────────────────
-        # Every tracked object's disappeared counter goes up.
-        # If any exceed the threshold, they've left the scene — deregister.
+        # Only penalise disappeared counters on real detection frames.
         if len(inputCentroids) == 0:
-            for objectID in list(self.disappeared.keys()):
-                self.disappeared[objectID] += 1
-                if self.disappeared[objectID] > self.maxDisappeared:
-                    self.deregister(objectID)
+            if is_detection_frame:
+                # YOLO actually ran and found nothing — increment counters
+                for objectID in list(self.disappeared.keys()):
+                    self.disappeared[objectID] += 1
+                    if self.disappeared[objectID] > self.maxDisappeared:
+                        self.deregister(objectID)
+            # On skipped frames: do nothing — centroids stay at predicted pos
             return self.objects
 
         # ── CASE 2: No existing objects tracked yet ────────────────────
-        # First frame with detections: register every centroid as a new person.
         if len(self.objects) == 0:
             for centroid in inputCentroids:
                 self.register(centroid)
@@ -139,41 +179,32 @@ class CentroidTracker:
         objectCentroids = list(self.objects.values())
 
         # Use velocity-predicted positions for more accurate matching
-        # on subsequent frames (helps with fast-moving faces)
         predictedCentroids = []
         for oid in objectIDs:
             cx, cy = self.objects[oid]
             vx, vy = self.velocity[oid]
             predictedCentroids.append((cx + vx, cy + vy))
 
-        # scipy.spatial.distance.cdist computes the pairwise Euclidean distance
-        # between every predicted centroid (rows) and every new centroid (columns).
-        # Result: D[i][j] = distance from predicted object i to new centroid j.
+        # Pairwise Euclidean distances: D[i][j] = dist(predicted_obj_i, new_centroid_j)
         D = dist.cdist(np.array(predictedCentroids), np.array(inputCentroids))
 
-        # Greedy matching: sort rows by their smallest distance, then pick
-        # the column (new centroid) that each row is closest to.
-        rows = D.min(axis=1).argsort()       # Existing objects sorted by best match
-        cols = D.argmin(axis=1)[rows]         # Corresponding best new centroid index
+        # Hungarian (optimal) matching — guarantees globally optimal 1:1
+        # assignment, preventing swap bugs that greedy matching can cause
+        # when multiple faces appear simultaneously or are close together.
+        row_ind, col_ind = linear_sum_assignment(D)
 
-        usedRows = set()  # Existing objects already matched
-        usedCols = set()  # New centroids already claimed
+        usedRows = set()
+        usedCols = set()
 
-        for (row, col) in zip(rows, cols):
-            # Skip if either side already matched (prevent double assignment)
-            if row in usedRows or col in usedCols:
-                continue
-            # Skip if distance exceeds max — these are not the same person
+        for (row, col) in zip(row_ind, col_ind):
             if D[row, col] > self.maxDistance:
                 continue
 
-            # Match found: update this object's centroid to the new position
+            # Match found: update centroid and velocity
             objectID = objectIDs[row]
             oldCx, oldCy = self.objects[objectID]
             newCx, newCy = inputCentroids[col]
 
-            # Update velocity using exponential moving average
-            # new_v = alpha * displacement + (1 - alpha) * old_v
             alpha = self.velocitySmoothing
             old_vx, old_vy = self.velocity[objectID]
             new_vx = alpha * (newCx - oldCx) + (1 - alpha) * old_vx
@@ -181,24 +212,24 @@ class CentroidTracker:
             self.velocity[objectID] = (new_vx, new_vy)
 
             self.objects[objectID] = inputCentroids[col]
-            self.disappeared[objectID] = 0  # Reset disappeared counter
+            self.disappeared[objectID] = 0
             usedRows.add(row)
             usedCols.add(col)
 
-        # ── Handle unmatched existing objects (in ALL cases) ───────────
-        # These tracked objects had no matching new centroid this frame.
-        # Increment their disappeared counter; deregister if over threshold.
+        # ── Handle unmatched existing objects ──────────────────────────
         unusedRows = set(range(0, D.shape[0])).difference(usedRows)
         unusedCols = set(range(0, D.shape[1])).difference(usedCols)
 
-        for row in unusedRows:
-            objectID = objectIDs[row]
-            self.disappeared[objectID] += 1
-            if self.disappeared[objectID] > self.maxDisappeared:
-                self.deregister(objectID)
+        if is_detection_frame:
+            # Only penalise on real detection frames
+            for row in unusedRows:
+                objectID = objectIDs[row]
+                self.disappeared[objectID] += 1
+                if self.disappeared[objectID] > self.maxDisappeared:
+                    self.deregister(objectID)
+        # On skipped frames, unmatched objects simply keep their current centroid
 
-        # ── Handle unmatched new centroids ─────────────────────────────
-        # These are faces that don't match any existing object → new people.
+        # ── Handle unmatched new centroids → new people ────────────────
         for col in unusedCols:
             self.register(inputCentroids[col])
 

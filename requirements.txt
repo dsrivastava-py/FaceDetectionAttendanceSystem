@@ -5,6 +5,9 @@ pandas>=2.0.0
 scipy>=1.10.0
 torch>=2.0.0
 
-# Face recognition (requires dlib — see README for Windows install steps)
-# pip install cmake dlib face_recognition
-face_recognition>=1.3.0
+# Face recognition backend (pure PyTorch — no dlib/CMake required)
+facenet-pytorch>=2.5.2
+
+# Required for registration dialog face-crop preview (ImageTk)
+# tkinter is bundled with the Python standard library — no pip install needed
+Pillow>=9.0.0
